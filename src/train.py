@@ -1,364 +1,187 @@
 import torch
-from torch.nn import functional as F
-import pytorch_lightning as pl
-from torch_geometric_temporal.signal import StaticGraphTemporalSignal
-from sklearn.preprocessing import MinMaxScaler
-import wandb
-import matplotlib.pyplot as plt
-import PIL
-import numpy as np
 import torch.nn as nn
-import io
-import json
-from sklearn.metrics import mean_absolute_error as MAE
-
-from utils import *
-from models import *
-import warnings
-
-warnings.filterwarnings("ignore", category=UserWarning)
-
-from torch_geometric.loader import DataLoader
-from torch_geometric.data import Data
-from torch.utils.data import Dataset
+import numpy as np
+from sklearn.metrics import mean_absolute_error
+from src.utils import load_prediction_data
 
 
-class Dataset_custom(Dataset):
+def _prepare_batch_train(batch, params, device):
+    """
+    Prende un batch (train/val/test) e restituisce i tensori già slice-ati
+    come faceva training_step/validation_step/test_step.
+    Ritorna anche x_power (solo usato per logging in val/test).
+    """
+    # x completo dal batch
+    x_full = batch.x.to(device)
+    y_full = batch.y.to(device)
 
-    def __init__(self, params):
-        self.params = params
-        self._read_json_data()
-        self.lags = None
-        self.features = None
-        self.features_corrupted = None
-        self.targets = None
-        self.features_temperatures = None
-        self.targets_temperatures = None
-        self.features_winds = None
-        self.targets_winds = None
-        self.number_of_station = None
-        self.encoded_data = []
-        self.read_dataset(self.params.LAGS)
+    # slice di x come nel codice Lightning
+    if params.multivariate:
+        # x = batch.x[:, : int(LAGS * INPUT_CHANNELS)]
+        x_input = x_full[:, : int(params.lags * params.input_channels)]
+    else:
+        # x = batch.x[:, : LAGS]
+        x_input = x_full[:, : params.lags]
 
-    def _read_json_data(self):
-        file = self.params.PATH_DATASET
-        with open(file) as f:
-            self._dataset = json.load(f)
+    # slice di y
+    # y = batch.y[:, : PREDICTION_WINDOW]
+    y_target = y_full[:, : params.prediction_window]
 
-    def _get_edges(self):
-        self._edges = np.array(self._dataset["edges"]).T
+    # x_power = x[:, :LAGS] (serve solo per logging delle predizioni)
+    x_power = x_input[:, : params.lags]
 
-    def _get_edge_weights(self):
-        self._edge_weights = np.array(self._dataset["weights"]).T
+    edge_index = batch.edge_index.to(device)
+    edge_weight = batch.edge_attr.to(device)
 
-    def _get_targets_and_features(self):
-        # Power
-        stacked_target = np.stack(self._dataset["block"])
-        stacked_target = stacked_target[self.params.INIT_LIMIT_TS:self.params.END_LIMIT_TS, :]
-        # # #MOD ONLY_DAY_SERIES
-        if self.params.ONLY_DAY_VALUES:
-            only_day_values_index = []
-            for i in range(len(stacked_target)):
-                elem = stacked_target[i]
-                if float(0.0) in elem:
-                    continue
+    return x_input, y_target, edge_index, edge_weight, x_power
+
+
+def forward_step(model, criterion, batch, params, device):
+    x_input, y_target, edge_index, edge_weight, x_power = _prepare_batch_train(batch, params, device)
+    y_pred = model(x_input, edge_index, edge_weight)
+    loss = criterion(y_pred, y_target)
+    mae = mean_absolute_error(y_pred.detach().cpu().numpy(), y_target.detach().cpu().numpy())
+    return loss, mae, x_power, y_pred, y_target
+
+
+def train(params, data_module, model, device):
+    train_loader, val_loader, test_loader = data_module.train_dataloader(), data_module.val_dataloader(), data_module.test_dataloader()
+    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=params.lr)
+    current_lr = params.lr
+    min_val_loss = float('inf')
+    patience = -1  # parte da -1 come nel modulo
+    val_loss_during_training = []
+
+    # Per logging ordinato
+    history = {
+        "lr": [],
+        "train_loss": [],
+        "train_MAE": [],
+        "val_loss": [],
+        "val_MAE": [],
+        "val_loss_during_training": val_loss_during_training,
+        "test_loss": None,
+        "test_MAE": None,
+    }
+
+    for epoch in range(params.epochs):
+        # Limit train batches if needed
+        train_min_length = min(params.limit_train_batches * params.len_train,
+                               params.len_train)
+        val_min_length = min(params.limit_val_batches * params.len_val,
+                             params.len_val)
+
+        # batch casuale da loggare in validazione (self.index)
+        val_debug_batch_idx = np.random.randint(0, max(val_min_length - 1, 1))
+
+        # log lr (in Lightning: self.log('lr', ... on_epoch=True))
+        history["lr"].append(current_lr)
+
+        # --------- TRAIN ---------
+        model.train()
+        running_train_loss = 0.0
+        running_train_mae = 0.0
+        n_train_batches = 0
+
+        for batch_idx, batch in enumerate(train_loader):
+            if batch_idx >= train_min_length:
+                break
+
+            train_loss, batch_mae, _, _, _ = forward_step(model, criterion, batch, params, device)
+
+            optimizer.zero_grad()
+            train_loss.backward()
+            optimizer.step()
+
+            running_train_loss += train_loss.item()
+            running_train_mae += batch_mae
+            n_train_batches += 1
+
+        epoch_train_loss = running_train_loss / max(n_train_batches, 1)
+        epoch_train_mae = running_train_mae / max(n_train_batches, 1)
+
+        # --------- VALIDATION ---------
+        if epoch % params.check_val_every_n_epoch == 0:
+            model.eval()
+            running_val_loss = 0.0
+            running_val_mae = 0.0
+            n_val_batches = 0
+
+            with torch.no_grad():
+                for batch_idx, batch in enumerate(val_loader):
+                    if batch_idx >= val_min_length:
+                        break
+
+                    val_loss, batch_mae, x_power, y_pred, y_target = forward_step(model, criterion, batch, params, device)
+                    running_val_loss += val_loss.item()
+                    running_val_mae += batch_mae
+                    n_val_batches += 1
+
+                    if batch_idx == val_debug_batch_idx:
+                        load_prediction_data(x_power, y_target, y_pred, params,"Validation")
+
+            epoch_val_loss = running_val_loss / max(n_val_batches, 1)
+            epoch_val_mae = running_val_mae / max(n_val_batches, 1)
+
+            if epoch < 1:
+                # nel Lightning: se current_epoch < 1 non applica la logica di LR scheduling
+                pass
+            else:
+                if epoch_val_loss < min_val_loss:
+                    min_val_loss = epoch_val_loss
+                    patience = 0
                 else:
-                    only_day_values_index.append(i)
-        # stacked_target = np.array(new_st)
-        # # #ENDMOD
-        scaler = MinMaxScaler()
-        scaler.fit(stacked_target)
-        standardized_target = scaler.transform(stacked_target)
-        # Temperature
-        stacked_temp = np.stack(self._dataset["block_temp"])
-        stacked_temp = stacked_temp[self.params.INIT_LIMIT_TS:self.params.END_LIMIT_TS, :]
-        scaler = MinMaxScaler()
-        scaler.fit(stacked_temp)
-        standardized_temp = scaler.transform(stacked_temp)
-        # Wind
-        stacked_wind = np.stack(self._dataset["block_wind"])
-        stacked_wind = stacked_wind[self.params.INIT_LIMIT_TS:self.params.END_LIMIT_TS, :]
-        scaler = MinMaxScaler()
-        scaler.fit(stacked_wind)
-        standardized_wind = scaler.transform(stacked_wind)
-        # Month
-        stacked_month = np.stack(self._dataset["block_month"])
-        stacked_month = stacked_month[self.params.INIT_LIMIT_TS:self.params.END_LIMIT_TS, :]
-        scaler = MinMaxScaler()
-        scaler.fit(stacked_month)
-        standardized_month = scaler.transform(stacked_month)
-        # Hour
-        stacked_hour = np.stack(self._dataset["block_hour"])
-        stacked_hour = stacked_hour[self.params.INIT_LIMIT_TS:self.params.END_LIMIT_TS, :]
-        scaler = MinMaxScaler()
-        scaler.fit(stacked_hour)
-        standardized_hour = scaler.transform(stacked_hour)
+                    patience += 1
+                    if patience == params.lr_patience:
+                        # Decadimento LR
+                        current_lr = current_lr * params.decay_lr
+                        for group in optimizer.param_groups:
+                            group["lr"] = current_lr
+                            print(group["lr"])
+                        patience = 0
 
-        self.number_of_station = stacked_target.shape[1]
-
-        if self.params.ONLY_DAY_VALUES:
-            standardized_target = np.take(standardized_target, only_day_values_index,0)
-            standardized_temp = np.take(standardized_temp, only_day_values_index,0)
-            standardized_wind = np.take(standardized_wind, only_day_values_index,0)
-            standardized_month = np.take(standardized_month, only_day_values_index,0)
-            standardized_hour = np.take(standardized_hour, only_day_values_index,0)
+        # salva storico
+        history["train_loss"].append(epoch_train_loss)
+        history["train_MAE"].append(epoch_train_mae)
+        history["val_loss"].append(epoch_val_loss)
+        history["val_MAE"].append(epoch_val_mae)
+        val_loss_during_training.append(epoch_val_loss)
 
 
-        self.features = [
-            np.concatenate((standardized_target[i: i + self.lags, :].T,
-                            standardized_temp[i: i + self.lags, :].T,
-                            standardized_wind[i: i + self.lags, :].T,
-                            standardized_month[i: i + self.lags, :].T,
-                            standardized_hour[i: i + self.lags, :].T), axis=-1)
 
-            # list of (4, 3, 24)
-            for i in range(standardized_target.shape[0] - self.lags - self.params.PREDICTION_WINDOW)
-        ]
-
-        self.targets = [
-            np.concatenate((standardized_target[i:i + self.params.PREDICTION_WINDOW, :].T,
-                            standardized_temp[i:i + self.params.PREDICTION_WINDOW, :].T,
-                            standardized_wind[i:i + self.params.PREDICTION_WINDOW, :].T,
-                            standardized_month[i:i + self.params.PREDICTION_WINDOW, :].T,
-                            standardized_hour[i:i + self.params.PREDICTION_WINDOW, :].T), axis=-1)
-
-            for i in range(self.lags, standardized_target.shape[0] - self.params.PREDICTION_WINDOW)
-        ]
+        # Piccolo print stile logger Lightning
+        print(f"[Epoch {epoch:03d}] "
+            f"lr={current_lr:.6f} "
+            f"train_loss={epoch_train_loss:.6f} "
+            f"train_MAE={epoch_train_mae:.6f} "
+            f"val_loss={epoch_val_loss:.6f} "
+            f"val_MAE={epoch_val_mae:.6f} "
+            f"patience={patience}")
 
 
-    def __len__(self):
-        return len(self.features)
+    test_debug_indices = np.random.randint(0, max(val_min_length - 1, 1), 10)
+    running_test_loss = 0.0
+    running_test_mae = 0.0
+    n_test_batches = 0
 
-    def __getitem__(self, idx):
-        return self.encoded_data[idx]
+    model.eval()
+    with torch.no_grad():
+        for batch_idx, batch in enumerate(test_loader):
+            test_loss, batch_mae, x_power, y_pred, y_target = forward_step(model, criterion, batch, params, device)
+            running_test_loss += test_loss.item()
+            running_test_mae += batch_mae
+            n_test_batches += 1
 
-    def read_dataset(self, lags) -> StaticGraphTemporalSignal:
-        self.lags = lags
-        self._get_edges()
-        self._get_edge_weights()
-        self._get_targets_and_features()
-        for i in range(len(self.features)):
-            self.encoded_data.append(Data(x=torch.FloatTensor(self.features[i]),
-                                          edge_index=torch.LongTensor(self._edges),
-                                          edge_attr=torch.FloatTensor(self._edge_weights),
-                                          y=torch.FloatTensor(self.targets[i])))
+            # logging predizioni (Lightning: if (batch_idx in self.index))
+            if batch_idx in test_debug_indices:
+                load_prediction_data(x_power, y_target, y_pred, params,"Test")
 
+    final_test_loss = running_test_loss / max(n_test_batches, 1)
+    final_test_mae = running_test_mae / max(n_test_batches, 1)
 
-class DataModule(pl.LightningDataModule):
-    def __init__(self, params):
-        super().__init__()
-        self.params = params
-        self.num_station = None
-        self.train_loader = None
-        self.val_loader = None
-        self.test_loader = None
-        dataset = Dataset_custom(self.params)
-        self.num_station = dataset.number_of_station
-        len_dataset = len(dataset)
-        train_ratio = 0.7
-        val_test_ratio = 0.5
-        train_snapshots = int(train_ratio * len_dataset)
-        val_test_snapshots = len_dataset - train_snapshots
-        val_snapshots = int(val_test_ratio * val_test_snapshots)
-        test_snapshots = len_dataset - train_snapshots - val_snapshots
-        tr_db, val_db, te_db = torch.utils.data.random_split(dataset, [train_snapshots, val_snapshots, test_snapshots])
-        self.train_loader = DataLoader(tr_db, batch_size=self.params.BATCH_SIZE, shuffle=True)
-        self.val_loader = DataLoader(val_db, batch_size=self.params.BATCH_SIZE)
-        self.test_loader = DataLoader(te_db, batch_size=self.params.BATCH_SIZE)
+    history["test_loss"] = final_test_loss
+    history["test_MAE"] = final_test_mae
 
-    # def setup(self, stage=None):
-
-    def get_len_loader(self):
-        len_train = 0
-        len_val = 0
-        len_test = 0
-        for _ in self.train_loader: len_train += 1
-        for _ in self.val_loader: len_val += 1
-        for _ in self.test_loader: len_test += 1
-        return len_train, len_val, len_test
-
-    def train_dataloader(self):
-        return self.train_loader
-
-    def val_dataloader(self):
-        return self.val_loader
-
-    def test_dataloader(self):
-        return self.test_loader
-
-
-class TrainingModule(pl.LightningModule):
-    def __init__(self, params):
-        super().__init__()
-        self.params = params
-
-        # Index
-        self.index = 0
-        self.train_min_length = None
-        self.val_min_length = None
-        # Lr
-        self.learning_rate = self.params.LR
-        self.automatic_optimization = False
-
-        if self.params.FORECASTING:
-            # Models
-            self.GNN_Forecasting = GNN_Forecasting(params)
-            self.mse_f = nn.MSELoss()
-        self.current_val_loss = 0
-        self.min_val_loss = 100000
-        self.patience = -1
-        self.val_loss_during_training = []
-
-    """ Index """
-
-    def on_train_epoch_start(self):  # on_epoch_start
-        self.train_min_length = min(self.params.LIMIT_TRAIN_BATCHES * self.params.LEN_TRAIN, self.params.LEN_TRAIN)
-        self.val_min_length = min(self.params.LIMIT_VAL_BATCHES * self.params.LEN_VAL, self.params.LEN_VAL)
-        self.index = np.random.randint(0, self.val_min_length - 1)
-        self.log('lr', self.learning_rate, on_step=False, on_epoch=True, prog_bar=True, logger=True)
-
-    # def on_validation_epoch_end(self):
-    #     self.val_loss_during_training.append(self.current_val_loss/self.params.LEN_VAL)
-    #     self.current_val_loss = 0
-
-    def on_validation_end(self):
-        if self.current_epoch < 1:
-            pass
-        else:
-            if self.current_val_loss < self.min_val_loss:
-                self.min_val_loss = self.current_val_loss
-                self.patience = 0
-            else:
-                self.patience += 1
-                if self.patience == self.params.LR_PATIENCE:
-                    main_opt = self.optimizers()
-                    self.learning_rate = self.learning_rate * self.params.DECAY_LR
-                    for group in main_opt.param_groups:
-                        group["lr"] = self.learning_rate
-                    self.patience = 0
-        self.val_loss_during_training.append(self.current_val_loss/self.params.LEN_VAL)
-        self.current_val_loss = 0
-
-    def forward(self, input, edge_index, edge_weight):
-        output = self.GNN_Forecasting(input, edge_index, edge_weight)
-        return output
-
-    """ Step """
-
-    def training_step(self, train_batch, batch_idx):
-        # Get data from batches
-        if self.params.MULTIVARIATE:
-            #x = train_batch.x
-            x = train_batch.x[:, :int(self.params.LAGS*self.params.INPUT_CHANNELS)]
-        else:
-            x = train_batch.x[:, :self.params.LAGS]
-        y = train_batch.y[:, :self.params.PREDICTION_WINDOW]
-        edge_index = train_batch.edge_index
-        edge_weight = train_batch.edge_attr
-
-        if self.params.FORECASTING:
-            main_opt = self.optimizers()
-            if self.params.MULTIVARIATE:
-                y_predicted = self.forward(x, edge_index, edge_weight)
-                # y_predicted = get_only_day_data(y, y_predicted, self.params.DEVICE)
-                loss_forecasting = self.mse_f(y_predicted, y)
-                loss_forecasting_tot = loss_forecasting
-                main_opt.zero_grad()
-                self.manual_backward(loss_forecasting_tot)
-                main_opt.step()
-                self.log('train_loss_FM_power', loss_forecasting, on_step=False, on_epoch=True, prog_bar=True,
-                         logger=True, batch_size=self.params.BATCH_SIZE)
-                train_mae = MAE(y_predicted.cpu().detach().numpy(), y.cpu().detach().numpy())
-                self.log('train_MAE_FM', train_mae, on_step=False, on_epoch=True, prog_bar=True, logger=True,
-                         batch_size=self.params.BATCH_SIZE)
-            else:
-                y_predicted = self.forward(x, edge_index, edge_weight)
-                # y_predicted = get_only_day_data(y, y_predicted, self.params.DEVICE)
-                loss_forecasting = self.mse_f(y_predicted, y)
-                main_opt.zero_grad()
-                self.manual_backward(loss_forecasting)
-                main_opt.step()
-                self.log('train_loss_FU', loss_forecasting, on_step=False, on_epoch=True, prog_bar=True,
-                         logger=True, batch_size=self.params.BATCH_SIZE)
-                train_mae = MAE(y_predicted.cpu().detach().numpy(), y.cpu().detach().numpy())
-                self.log('train_MAE_FU', train_mae, on_step=False, on_epoch=True, prog_bar=True, logger=True,
-                         batch_size=self.params.BATCH_SIZE)
-
-    def validation_step(self, val_batch, batch_idx):
-        # Get data from batches
-        if self.params.MULTIVARIATE:
-            #x = val_batch.x
-            x = val_batch.x[:, :int(self.params.LAGS*self.params.INPUT_CHANNELS)]
-
-        else:
-            x = val_batch.x[:, :self.params.LAGS]
-        y = val_batch.y[:, :self.params.PREDICTION_WINDOW]
-        x_power = x[:, :self.params.LAGS]
-        edge_index = val_batch.edge_index
-        edge_weight = val_batch.edge_attr
-
-        if self.params.FORECASTING:
-            if self.params.MULTIVARIATE:
-                y_predicted = self.forward(x, edge_index, edge_weight)
-                # y_predicted = get_only_day_data(y, y_predicted, self.params.DEVICE)
-                loss_forecasting = self.mse_f(y_predicted, y)
-                self.log('val_loss_FM_power', loss_forecasting, on_step=False, on_epoch=True, prog_bar=True,
-                         logger=True, batch_size=self.params.BATCH_SIZE)
-                val_mae = MAE(y_predicted.cpu().detach().numpy(), y.cpu().detach().numpy())
-                self.log('val_MAE_FM', val_mae, on_step=False, on_epoch=True, prog_bar=True, logger=True,
-                         batch_size=self.params.BATCH_SIZE)
-            else:
-                y_predicted = self.forward(x, edge_index, edge_weight)
-                # y_predicted = get_only_day_data(y, y_predicted, self.params.DEVICE)
-                loss_forecasting = self.mse_f(y_predicted, y)
-                self.log('val_loss_FU', loss_forecasting, on_step=False, on_epoch=True, prog_bar=True,
-                         logger=True, batch_size=self.params.BATCH_SIZE)
-                val_mae = MAE(y_predicted.cpu().detach().numpy(), y.cpu().detach().numpy())
-                self.log('val_MAE_FU', val_mae, on_step=False, on_epoch=True, prog_bar=True, logger=True,
-                         batch_size=self.params.BATCH_SIZE)
-            if (batch_idx == self.index) :#and self.params.LOGGER:
-                load_prediction_data(x_power, y, y_predicted, self.params, "Validation")
-        self.current_val_loss += loss_forecasting
-
-    def on_test_start(self):
-        self.index = np.random.randint(0, self.val_min_length - 1, 10)
-
-
-    def test_step(self, test_batch, batch_idx):
-        # Get data from batches
-        if self.params.MULTIVARIATE:
-            #x = test_batch.x
-            x = test_batch.x[:, :int(self.params.LAGS*self.params.INPUT_CHANNELS)]
-
-        else:
-            x = test_batch.x[:, :self.params.LAGS]
-        y = test_batch.y[:, :self.params.PREDICTION_WINDOW]
-        x_power = x[:, :self.params.LAGS]
-        edge_index = test_batch.edge_index
-        edge_weight = test_batch.edge_attr
-
-        if self.params.FORECASTING:
-            if self.params.MULTIVARIATE:
-                y_predicted = self.forward(x, edge_index, edge_weight)
-                # y_predicted = get_only_day_data(y, y_predicted, self.params.DEVICE)
-                loss_forecasting = self.mse_f(y_predicted, y)
-                self.log('test_loss_FM_power', loss_forecasting, on_step=False, on_epoch=True, prog_bar=True,
-                         logger=True, batch_size=self.params.BATCH_SIZE)
-                test_mae = MAE(y_predicted.cpu().detach().numpy(), y.cpu().detach().numpy())
-                self.log('test_MAE_FM', test_mae, on_step=False, on_epoch=True, prog_bar=True, logger=True,
-                         batch_size=self.params.BATCH_SIZE)
-            else:
-                y_predicted = self.forward(x, edge_index, edge_weight)
-                # y_predicted = get_only_day_data(y, y_predicted, self.params.DEVICE)
-                loss_forecasting = self.mse_f(y_predicted, y)
-                self.log('test_loss_FU', loss_forecasting, on_step=False, on_epoch=True, prog_bar=True,
-                         logger=True, batch_size=self.params.BATCH_SIZE)
-                test_mae = MAE(y_predicted.cpu().detach().numpy(), y.cpu().detach().numpy())
-                self.log('test_MAE_FU', test_mae, on_step=False, on_epoch=True, prog_bar=True, logger=True,
-                         batch_size=self.params.BATCH_SIZE)
-            if (batch_idx in self.index):# and self.params.LOGGER:
-                load_prediction_data(x_power, y, y_predicted, self.params, "Test")
-
-    def configure_optimizers(self):
-        main_opt = torch.optim.Adam(list(self.GNN_Forecasting.parameters()), lr=self.learning_rate)
-        return main_opt
+    print(f"[TEST] loss={final_test_loss:.6f}  MAE={final_test_mae:.6f}")
+    return model, history

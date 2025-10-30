@@ -1,17 +1,13 @@
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+from torch.nn import Parameter, init
 from torch_geometric.nn.conv import MessagePassing
 from torch_geometric.typing import OptTensor
-from torch_geometric.utils import (add_self_loops, get_laplacian,
-                                   remove_self_loops)
-from torch.nn import Conv1d
-import torch.nn.functional as F
-
-from typing import Optional
 from torch_geometric.nn.inits import zeros
-
-import torch
-from torch.nn import Parameter, init
-from torch import Tensor
+from torch_geometric.utils import get_laplacian, remove_self_loops
 import math
+from typing import Optional
 
 
 class CausalConv1d(torch.nn.Conv1d):

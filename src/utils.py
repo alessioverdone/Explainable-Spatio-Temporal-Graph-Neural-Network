@@ -1,6 +1,6 @@
+from time import strftime
 import torch
 import random
-import wandb
 import io
 import PIL
 from pylab import rcParams
@@ -93,7 +93,7 @@ def plot_and_save_loss(loss, total_time, params):
 
     fig2, ax2 = plt.subplots()
     ax2.yaxis.grid(linewidth=0.5, alpha=0.3)
-    time_per_epoch = total_time/params.EPOCHS
+    time_per_epoch = total_time/params.epochs
     curr_step = 0
     x_axis_time = [0]
     for i in range(len(loss) -1 ):
@@ -121,7 +121,7 @@ def load_prediction_data(x, y_f, h_f, params, phase):
         Load images on wandb logger
     """
 
-    index = random.randint(0, params.NUM_STATION - 1)
+    index = random.randint(0, params.num_station - 1)
     features_f = x[index, :]
     predictions_f = h_f[index, :]
     targets_f = y_f[index, :]
@@ -156,8 +156,8 @@ def visualization_output_imputation(x, y_f, h_f, params, station_name):
     matplotlib.rc('pdf', fonttype=42)
     # matplotlib.font_manager._rebuild()
 
-    x_axis_feature = np.arange(params.LAGS)
-    x_axis_target = np.arange(params.LAGS - 1, params.LAGS + params.PREDICTION_WINDOW)
+    x_axis_feature = np.arange(params.lags)
+    x_axis_target = np.arange(params.lags - 1, params.lags + params.prediction_window)
     target_sequence = torch.cat((x[-1].unsqueeze(dim=0).cpu(), y_f.cpu()))
     predicted_sequence = torch.cat((x[-1].unsqueeze(dim=0).cpu(), h_f.cpu()))
 
@@ -176,8 +176,8 @@ def visualization_output_imputation(x, y_f, h_f, params, station_name):
     ax.legend()
     plt.tight_layout()
     id = random.randint(1, 1000000)
-    if params.SAVE_IMGS:
-        fig.savefig('imgs/' + str(id) +'_Notte_'+ str(params.NOTTE)+str('Win_')+str(params.PREDICTION_WINDOW)+'_prova.pdf', bbox_inches='tight', pad_inches=0)
+    if params.save_imgs:
+        fig.savefig('imgs/' + str(id) +'_Notte_'+ str(params.notte)+str('Win_')+str(params.prediction_window)+'_prova.pdf', bbox_inches='tight', pad_inches=0)
 
     plt.title(station_name)
     pil_image = buffer_plot_and_get(fig)
@@ -188,8 +188,8 @@ def visualization_output_imputation(x, y_f, h_f, params, station_name):
 # Cumulative loss display
 def loss_used(params):
     loss_list = []
-    if params.FORECASTING:
-        if params.MULTIVARIATE:
+    if params.forecasting:
+        if params.multivariate:
             loss_list.append('test_loss_FM_power')
             loss_list.append('test_MAE_FM')
         else:
@@ -206,7 +206,7 @@ def get_value_of_same_loss(list_of_dict, name):
     return np.array(values)
 
 
-def print_runs_results(params, RUNS, results):
+def print_runs_results(params, runs, results):
     loss_names = loss_used(params)
     for name in loss_names:
         loss_values = get_value_of_same_loss(results, name)
@@ -221,10 +221,19 @@ def print_runs_results(params, RUNS, results):
 def get_run_name(db, input_ws, output_ws, params):
     # Test
     test = '-'
-    if params.FORECASTING:
+    if params.forecasting:
         test = 'F'
-        if params.MULTIVARIATE:
+        if params.multivariate:
             test += 'M'
 
-    name_run = "%s_%s_%s_%s_%s" % (params.GNN_MODEL, test, db, input_ws, output_ws)
+    name_run = "%s_%s_%s_%s_%s" % (params.gnn_model, test, db, input_ws, output_ws)
     return name_run
+
+def update_params(data_module, params):
+    params.num_station = data_module.num_station
+    params.len_train, params.len_val, params.len_test = data_module.get_len_loader()
+    print(params.len_train, params.len_val, params.len_test)
+    print('Number of station: ', str(params.num_station))
+    params.name_run = params.exp_name + '__' + strftime("%d/%m/%y") + '_' + strftime("%H:%M:%S")
+    print("Run name: ", params.name_run)
+    return params
